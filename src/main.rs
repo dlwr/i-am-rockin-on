@@ -76,7 +76,10 @@ async fn main() -> anyhow::Result<()> {
                 cfg.funkstudy_screen_name.clone(),
                 cfg.funkstudy_backfill_days,
             )
-            .with_hashtags(cfg.funkstudy_hashtags.clone()),
+            .with_hashtags(cfg.funkstudy_hashtags.clone())
+            // 前回成功アンカーで検索窓を縮める（クレジット節約）。 手動リペアの
+            // bin/scrape は配線しないので、 env の窓がそのまま効く。
+            .with_scrape_log(log.clone()),
         );
         Arc::new(ScrapePipeline {
             source,
