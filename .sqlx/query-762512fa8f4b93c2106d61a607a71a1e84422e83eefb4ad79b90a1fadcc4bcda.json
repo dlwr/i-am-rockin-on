@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT finished_at FROM scrape_runs\n               WHERE source_id = ? AND status = 'success' AND finished_at IS NOT NULL\n               ORDER BY finished_at DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "finished_at",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "762512fa8f4b93c2106d61a607a71a1e84422e83eefb4ad79b90a1fadcc4bcda"
+}

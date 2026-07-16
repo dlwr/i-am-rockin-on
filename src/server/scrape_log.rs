@@ -56,6 +56,32 @@ impl ScrapeLog {
         Ok(())
     }
 
+    /// 直近の成功 run の finished_at。 成功 run が無ければ None。
+    /// funkstudy の増分取得アンカーに使う（失敗 run はアンカーを進めないので、
+    /// 障害期間があっても次の成功 run が自動的に広い窓で拾い直す）。
+    pub async fn last_success_at(
+        &self,
+        source_id: &str,
+    ) -> AppResult<Option<chrono::DateTime<chrono::Utc>>> {
+        let row = sqlx::query!(
+            r#"SELECT finished_at FROM scrape_runs
+               WHERE source_id = ? AND status = 'success' AND finished_at IS NOT NULL
+               ORDER BY finished_at DESC LIMIT 1"#,
+            source_id,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|r| r.finished_at).and_then(|s| {
+            match chrono::DateTime::parse_from_rfc3339(&s) {
+                Ok(dt) => Some(dt.with_timezone(&chrono::Utc)),
+                Err(e) => {
+                    tracing::warn!(finished_at = %s, error = %e, "unparseable finished_at; ignoring anchor");
+                    None
+                }
+            }
+        }))
+    }
+
     pub async fn count(&self, source_id: &str) -> AppResult<i64> {
         let row = sqlx::query!(
             r#"SELECT COUNT(*) as "n!: i64" FROM scrape_runs WHERE source_id = ?"#,
@@ -90,5 +116,42 @@ mod tests {
     async fn count_returns_zero_for_unknown_source() {
         let log = ScrapeLog::new(setup().await);
         assert_eq!(log.count("does-not-exist").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn last_success_at_returns_none_when_no_success_runs() {
+        let pool = setup().await;
+        let log = ScrapeLog::new(pool);
+        let h = log.start("funkstudy").await.unwrap();
+        log.finish_error(&h, "boom").await.unwrap();
+        assert_eq!(log.last_success_at("funkstudy").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn last_success_at_returns_latest_success_for_the_source_only() {
+        let pool = setup().await;
+        // success 3 件（順不同 insert）+ より新しい error + 他ソースの新しい success。
+        // error と他ソースは無視され、 funkstudy success の最大値が返ること。
+        for (source, status, finished) in [
+            ("funkstudy", "success", "2026-07-01T22:00:00.000Z"),
+            ("funkstudy", "success", "2026-07-03T22:00:00.000Z"),
+            ("funkstudy", "success", "2026-07-02T22:00:00.000Z"),
+            ("funkstudy", "error", "2026-07-10T22:00:00.000Z"),
+            ("rokinon", "success", "2026-07-12T19:00:00.000Z"),
+        ] {
+            sqlx::query("INSERT INTO scrape_runs (source_id, status, finished_at) VALUES (?, ?, ?)")
+                .bind(source)
+                .bind(status)
+                .bind(finished)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let log = ScrapeLog::new(pool);
+        let got = log.last_success_at("funkstudy").await.unwrap().unwrap();
+        assert_eq!(
+            got,
+            "2026-07-03T22:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap()
+        );
     }
 }
