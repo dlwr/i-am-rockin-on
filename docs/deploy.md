@@ -31,6 +31,15 @@ SELECT count(*) FROM recommendations;
 ```
 flyctl ssh console -C "/app/scrape --source rokinon"
 flyctl ssh console -C "/app/scrape --source pitchfork"
+flyctl ssh console -C "/app/scrape --source funkstudy"
+```
+
+funkstudy の定期実行は前回成功時刻まで検索窓を縮めるが、 `bin/scrape` は
+`FUNKSTUDY_BACKFILL_DAYS` の日数をそのまま遡る。 長期の取り逃しを埋めるときは
+窓を広げて一発実行する:
+
+```
+flyctl ssh console -C "/bin/sh -c 'FUNKSTUDY_BACKFILL_DAYS=45 /app/scrape --source funkstudy'"
 ```
 
 ## 設定変更系の環境変数（任意）

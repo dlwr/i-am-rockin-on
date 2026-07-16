@@ -60,7 +60,7 @@ mise run visual
 | `FUNKSTUDY_API_KEY` | no | — | twitterapi.io の API キー。 未設定なら funkstudy ソースは無効 |
 | `FUNKSTUDY_ENABLED` | no | `1` | `0` で funkstudy ソースを無効化 |
 | `FUNKSTUDY_SCREEN_NAME` | no | `taizooo` | 監視する X アカウント |
-| `FUNKSTUDY_BACKFILL_DAYS` | no | `30` | advanced_search で遡る日数 |
+| `FUNKSTUDY_BACKFILL_DAYS` | no | `30` | advanced_search で遡る日数の上限。 定期実行は前回成功時刻 −7 日まで自動で窓を縮めてクレジットを節約する。 手動の `bin/scrape` は常にこの日数で遡るので、 取り逃しリペアはこちらで |
 | `FUNKSTUDY_HASHTAGS` | no | `yetanotherfunkstudy,yetanotherbachstudy,FUNKStudy` | 取り込む `#…study` 系タグ（カンマ区切り・`#` 任意）。複数は OR 検索 |
 | `DISABLE_SCRAPE` | no | — | `1` で initial scrape と定期スケジューラを抑止。 視覚回帰テスト向けの knob |
 
