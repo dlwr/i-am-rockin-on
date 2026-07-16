@@ -1,6 +1,7 @@
 use crate::domain::recommendation::NewRecommendation;
 use crate::server::adapter::source::{CandidateRef, MediaSource};
 use crate::server::error::{AppError, AppResult};
+use crate::server::scrape_log::ScrapeLog;
 use async_trait::async_trait;
 use chrono::{NaiveDate, Utc};
 use regex::Regex;
@@ -26,6 +27,9 @@ pub struct FunkstudyAdapter {
     /// replies が弾かれて回復に ~10s かかる。 exponential backoff (base, 2x, 4x) でしのぐ。
     retry_base: Duration,
     max_retries: u32,
+    /// 増分取得アンカー。 配線されていれば前回成功時点まで検索窓を縮める。
+    /// 手動リペア（bin/scrape）では配線せず、 env の backfill_days がそのまま効く。
+    scrape_log: Option<std::sync::Arc<ScrapeLog>>,
 }
 
 /// advanced_search 1 ページの最大件数 (twitterapi.io の仕様)。 これ以上は
@@ -50,7 +54,14 @@ impl FunkstudyAdapter {
             ],
             retry_base: Duration::from_secs(3),
             max_retries: 3,
+            scrape_log: None,
         }
+    }
+
+    /// 増分取得アンカーを配線する。 スケジューラ経路（main.rs）専用。
+    pub fn with_scrape_log(mut self, log: std::sync::Arc<ScrapeLog>) -> Self {
+        self.scrape_log = Some(log);
+        self
     }
 
     pub fn with_base_url(mut self, base_url: String) -> Self {
@@ -117,6 +128,22 @@ fn match_configured_hashtag(text: &str, configured: &[String]) -> Option<String>
         .iter()
         .find(|tag| lower.contains(&format!("#{}", tag.to_lowercase())))
         .cloned()
+}
+
+/// 増分取得のマージン。 前回成功時点より前のポストでも、 Spotify 返信がまだ付かず
+/// Retryable で保留中の候補がある。 返信ラグを吸収するため成功時点から 7 日遡って
+/// 検索窓に入れ続ける（= 返信が 7 日以上付かない候補はここで諦める）。
+const RESCAN_MARGIN_DAYS: i64 = 7;
+
+/// advanced_search の since 日付を決める。 前回成功アンカーがあれば
+/// 「アンカー − マージン」まで縮めてクレジット消費を抑え、 無ければ（または
+/// アンカーが古すぎれば）backfill_days を上限とする従来の窓に落とす。
+fn compute_since(today: NaiveDate, last_success: Option<NaiveDate>, backfill_days: i64) -> NaiveDate {
+    let floor = today - chrono::Duration::days(backfill_days);
+    match last_success {
+        Some(anchor) => (anchor - chrono::Duration::days(RESCAN_MARGIN_DAYS)).max(floor),
+        None => floor,
+    }
 }
 
 /// twitterapi.io advanced_search のクエリを組む。 ハッシュタグが複数なら
@@ -202,7 +229,20 @@ impl MediaSource for FunkstudyAdapter {
     }
 
     async fn list_candidates(&self) -> AppResult<Vec<CandidateRef>> {
-        let since = (Utc::now() - chrono::Duration::days(self.backfill_days))
+        let last_success = match &self.scrape_log {
+            Some(log) => match log.last_success_at(self.id()).await {
+                Ok(v) => v.map(|dt| dt.date_naive()),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to read last success anchor; falling back to full backfill window"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let since = compute_since(Utc::now().date_naive(), last_success, self.backfill_days)
             .format("%Y-%m-%d")
             .to_string();
         let query = build_query(&self.screen_name, &self.hashtags, &since);
@@ -326,6 +366,37 @@ mod tests {
     }
 
     #[test]
+    fn compute_since_falls_back_to_backfill_window_without_anchor() {
+        let today = NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
+        assert_eq!(
+            compute_since(today, None, 30),
+            NaiveDate::from_ymd_opt(2026, 6, 16).unwrap()
+        );
+    }
+
+    #[test]
+    fn compute_since_uses_anchor_minus_margin_when_recent() {
+        let today = NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
+        let anchor = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        // 昨日成功していれば 7 日マージンだけ遡る（30 日ではなく）
+        assert_eq!(
+            compute_since(today, Some(anchor), 30),
+            NaiveDate::from_ymd_opt(2026, 7, 8).unwrap()
+        );
+    }
+
+    #[test]
+    fn compute_since_never_widens_beyond_backfill_days() {
+        let today = NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
+        let anchor = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
+        // アンカーが古すぎても窓は backfill_days で頭打ち（コスト上限）
+        assert_eq!(
+            compute_since(today, Some(anchor), 30),
+            NaiveDate::from_ymd_opt(2026, 6, 16).unwrap()
+        );
+    }
+
+    #[test]
     fn build_query_single_vs_multiple_hashtags() {
         assert_eq!(
             build_query("taizooo", &["yetanotherfunkstudy".into()], "2026-05-03"),
@@ -389,6 +460,48 @@ mod tests {
             Some("yetanotherfunkstudy"),
             "search.json の text '#yetanotherfunkstudy' から検出して載せる"
         );
+    }
+
+    // scrape_log を配線すると、 since が「前回成功 − マージン」まで縮まって
+    // advanced_search に渡ること。 期待クエリ以外は 404 になるので、 成功すれば
+    // 縮んだ since で呼んだ証明になる。
+    #[tokio::test]
+    async fn list_candidates_narrows_since_with_scrape_log_anchor() {
+        use crate::server::scrape_log::ScrapeLog;
+        use sqlx::sqlite::SqlitePoolOptions;
+
+        let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        let yesterday = Utc::now() - chrono::Duration::days(1);
+        let finished_at = yesterday.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        sqlx::query(
+            "INSERT INTO scrape_runs (source_id, status, finished_at) VALUES ('funkstudy', 'success', ?)",
+        )
+        .bind(&finished_at)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let expected_since = (yesterday.date_naive() - chrono::Duration::days(7))
+            .format("%Y-%m-%d")
+            .to_string();
+        let expected_query =
+            format!("from:taizooo #yetanotherfunkstudy since:{expected_since}");
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/twitter/tweet/advanced_search"))
+            .and(wiremock::matchers::query_param("query", expected_query.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_string(fixture("search.json")))
+            .mount(&server)
+            .await;
+
+        let adapter = FunkstudyAdapter::new("key".into(), "taizooo".into(), 30)
+            .with_base_url(server.uri())
+            .with_hashtags(vec!["yetanotherfunkstudy".into()])
+            .with_scrape_log(std::sync::Arc::new(ScrapeLog::new(pool)));
+        let cands = adapter.list_candidates().await.unwrap();
+        assert_eq!(cands.len(), 1);
     }
 
     #[tokio::test]
