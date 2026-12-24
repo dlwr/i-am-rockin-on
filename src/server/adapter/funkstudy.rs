@@ -10,7 +10,7 @@ use serde::Deserialize;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-const DEFAULT_BASE_URL: &str = "https://api.twitterapi.io";
+const DEFAULT_BASE_URL: &str = "https://api.x.com";
 
 static SPOTIFY_ALBUM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https?://open\.spotify\.com/album/[A-Za-z0-9]+").unwrap());
@@ -18,13 +18,13 @@ static SPOTIFY_ALBUM_RE: LazyLock<Regex> =
 pub struct FunkstudyAdapter {
     client: Client,
     base_url: String,
-    api_key: String,
+    bearer_token: String,
     screen_name: String,
     backfill_days: i64,
     /// 取り込む `#yetanother…study` 系ハッシュタグ（`#` 抜き）。 複数なら OR 検索。
     hashtags: Vec<String>,
-    /// 429 バックオフの基準。 実測で twitterapi.io は QPS 制限があり、 search 直後の
-    /// replies が弾かれて回復に ~10s かかる。 exponential backoff (base, 2x, 4x) でしのぐ。
+    /// 429 バックオフの基準。 search/all は 1 リクエスト/秒の制限がある。
+    /// exponential backoff (base, 2x, 4x) でしのぐ。
     retry_base: Duration,
     max_retries: u32,
     /// 増分取得アンカー。 配線されていれば前回成功時点まで検索窓を縮める。
@@ -32,19 +32,18 @@ pub struct FunkstudyAdapter {
     scrape_log: Option<std::sync::Arc<ScrapeLog>>,
 }
 
-/// advanced_search 1 ページの最大件数 (twitterapi.io の仕様)。 これ以上は
-/// ページングが要るが、 funkstudy は低頻度なので 30 日窓は 1 ページに余裕で収まる。
-const SEARCH_PAGE_SIZE: usize = 20;
+/// 1 回の検索で辿るページ数の上限。 1 ページ最大 100 件なので通常は 1 ページで終わる。
+const MAX_SEARCH_PAGES: u32 = 10;
 
 impl FunkstudyAdapter {
-    pub fn new(api_key: String, screen_name: String, backfill_days: i64) -> Self {
+    pub fn new(bearer_token: String, screen_name: String, backfill_days: i64) -> Self {
         Self {
             client: Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()
                 .unwrap(),
             base_url: DEFAULT_BASE_URL.into(),
-            api_key,
+            bearer_token,
             screen_name,
             backfill_days,
             hashtags: vec![
@@ -84,20 +83,47 @@ impl FunkstudyAdapter {
         self
     }
 
-    /// twitterapi.io への GET。 429 は Retry-After ヘッダを返さないので exponential
-    /// backoff で max_retries 回までリトライする。 それ以外のステータスは error_for_status
-    /// に委ねる (呼び出し側で transient 判定)。
-    async fn get_json<T: serde::de::DeserializeOwned>(
-        &self,
-        url: &str,
-        params: &[(&str, &str)],
-    ) -> AppResult<T> {
+    /// 全期間検索。 recent search は 7 日分しか遡れず、 増分窓（8 日）にも足りない。
+    /// 空や短いページでも続きがありうるので、 終端は next_token の有無だけで判定する。
+    async fn search(&self, query: &str, since: NaiveDate) -> AppResult<Vec<Post>> {
+        let start_time = since.format("%Y-%m-%dT00:00:00Z").to_string();
+        let mut posts = Vec::new();
+        let mut next_token: Option<String> = None;
+        for _ in 0..MAX_SEARCH_PAGES {
+            let mut params = vec![
+                ("query", query),
+                ("start_time", start_time.as_str()),
+                ("max_results", "100"),
+                ("post.fields", "created_at,entities"),
+            ];
+            if let Some(token) = &next_token {
+                params.push(("next_token", token));
+            }
+            let page = self.search_page(&params).await?;
+            posts.extend(page.data);
+            next_token = page.meta.next_token;
+            if next_token.is_none() {
+                return Ok(posts);
+            }
+        }
+        tracing::warn!(
+            query,
+            count = posts.len(),
+            "X API search hit the page limit; older posts are not fetched"
+        );
+        Ok(posts)
+    }
+
+    /// 429 は exponential backoff で max_retries 回までリトライする。 それ以外の
+    /// ステータスは error_for_status に委ねる (呼び出し側で transient 判定)。
+    async fn search_page(&self, params: &[(&str, &str)]) -> AppResult<SearchResponse> {
+        let url = format!("{}/2/tweets/search/all", self.base_url);
         let mut attempt = 0u32;
         loop {
             let resp = self
                 .client
-                .get(url)
-                .header("X-API-Key", &self.api_key)
+                .get(&url)
+                .bearer_auth(&self.bearer_token)
                 .query(params)
                 .send()
                 .await?;
@@ -108,13 +134,13 @@ impl FunkstudyAdapter {
                     attempt,
                     wait_ms = wait.as_millis() as u64,
                     url,
-                    "twitterapi.io 429; backing off and retrying"
+                    "X API 429; backing off and retrying"
                 );
                 tokio::time::sleep(wait).await;
                 attempt += 1;
                 continue;
             }
-            return Ok(resp.error_for_status()?.json::<T>().await?);
+            return Ok(resp.error_for_status()?.json().await?);
         }
     }
 }
@@ -135,7 +161,7 @@ fn match_configured_hashtag(text: &str, configured: &[String]) -> Option<String>
 /// 検索窓に入れ続ける（= 返信が 7 日以上付かない候補はここで諦める）。
 const RESCAN_MARGIN_DAYS: i64 = 7;
 
-/// advanced_search の since 日付を決める。 前回成功アンカーがあれば
+/// 検索窓の開始日を決める。 前回成功アンカーがあれば
 /// 「アンカー − マージン」まで縮めてクレジット消費を抑え、 無ければ（または
 /// アンカーが古すぎれば）backfill_days を上限とする従来の窓に落とす。
 fn compute_since(today: NaiveDate, last_success: Option<NaiveDate>, backfill_days: i64) -> NaiveDate {
@@ -146,9 +172,9 @@ fn compute_since(today: NaiveDate, last_success: Option<NaiveDate>, backfill_day
     }
 }
 
-/// twitterapi.io advanced_search のクエリを組む。 ハッシュタグが複数なら
+/// 候補検索のクエリを組む。 ハッシュタグが複数なら
 /// `(#a OR #b)` で OR 検索する（funk / bach 等を 1 ソースでまとめて拾う）。
-fn build_query(screen_name: &str, hashtags: &[String], since: &str) -> String {
+fn build_query(screen_name: &str, hashtags: &[String]) -> String {
     let clause = match hashtags {
         [one] => format!("#{one}"),
         many => {
@@ -160,12 +186,12 @@ fn build_query(screen_name: &str, hashtags: &[String], since: &str) -> String {
             format!("({joined})")
         }
     };
-    format!("from:{screen_name} {clause} since:{since}")
+    format!("from:{screen_name} {clause} -is:retweet")
 }
 
-/// twitter の `createdAt`（例: "Sat May 30 12:00:00 +0000 2026"）を JST 日付に変換する。
+/// X API の `created_at`（例: "2026-05-30T12:00:00.000Z"）を JST 日付に変換する。
 fn created_at_to_jst_date(s: &str) -> Option<NaiveDate> {
-    chrono::DateTime::parse_from_str(s, "%a %b %d %H:%M:%S %z %Y")
+    chrono::DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|dt| (dt.with_timezone(&Utc) + chrono::Duration::hours(9)).date_naive())
 }
@@ -179,35 +205,25 @@ fn first_spotify_album_url(candidates: &[String]) -> Option<String> {
 
 #[derive(Debug, Deserialize)]
 struct SearchResponse {
+    /// 0 件のときはキーごと省略される。
     #[serde(default)]
-    tweets: Vec<Tweet>,
+    data: Vec<Post>,
+    meta: SearchMeta,
 }
 
 #[derive(Debug, Deserialize)]
-struct RepliesResponse {
-    // 実 API (twitterapi.io) の replies レスポンスは top-level が `tweets`。
-    // docs は `replies` と記載しているので、 両方受けられるよう alias を張る。
-    #[serde(default, alias = "tweets")]
-    replies: Vec<Tweet>,
+struct SearchMeta {
+    next_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Tweet {
+struct Post {
     id: String,
     #[serde(default)]
-    url: String,
-    #[serde(default)]
     text: String,
-    #[serde(default, rename = "createdAt")]
+    #[serde(default)]
     created_at: String,
-    author: Option<Author>,
     entities: Option<Entities>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Author {
-    #[serde(default, rename = "userName")]
-    user_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,8 +234,7 @@ struct Entities {
 
 #[derive(Debug, Deserialize)]
 struct UrlEntity {
-    #[serde(default, rename = "expanded_url")]
-    expanded_url: String,
+    expanded_url: Option<String>,
 }
 
 #[async_trait]
@@ -242,80 +257,36 @@ impl MediaSource for FunkstudyAdapter {
             },
             None => None,
         };
-        let since = compute_since(Utc::now().date_naive(), last_success, self.backfill_days)
-            .format("%Y-%m-%d")
-            .to_string();
-        let query = build_query(&self.screen_name, &self.hashtags, &since);
-        // 1 ページのみ取得する。 twitterapi.io の has_next_page は空ページでも true を
-        // 返す不安定値で、 それを信じてページングすると終端越えの cursor で 429 や
-        // `tweets:null` のデコード失敗を招く。 funkstudy は低頻度なので 1 ページで十分。
-        let url = format!("{}/twitter/tweet/advanced_search", self.base_url);
-        let resp: SearchResponse = self
-            .get_json(
-                &url,
-                &[
-                    ("query", query.as_str()),
-                    ("queryType", "Latest"),
-                    ("cursor", ""),
-                ],
-            )
-            .await?;
-        let got = resp.tweets.len();
-        let mut out = Vec::with_capacity(got);
-        for t in resp.tweets {
-            let source_url = if t.url.is_empty() {
-                format!("https://x.com/{}/status/{}", self.screen_name, t.id)
-            } else {
-                t.url
-            };
-            let source_id_override = match_configured_hashtag(&t.text, &self.hashtags);
-            out.push(CandidateRef {
-                source_external_id: t.id,
-                source_url,
-                source_id_override,
-            });
-        }
-        // 満杯ページ = 取りこぼしの可能性。 has_next_page は当てにならないので件数で判定し、
-        // silent な truncation を避けるため警告する。
-        if got >= SEARCH_PAGE_SIZE {
-            tracing::warn!(
-                count = got,
-                "funkstudy advanced_search returned a full page; older posts beyond 1 page are not fetched"
-            );
-        }
-        Ok(out)
+        let since = compute_since(Utc::now().date_naive(), last_success, self.backfill_days);
+        let query = build_query(&self.screen_name, &self.hashtags);
+        let posts = self.search(&query, since).await?;
+        Ok(posts
+            .into_iter()
+            .map(|p| CandidateRef {
+                source_url: format!("https://x.com/{}/status/{}", self.screen_name, p.id),
+                source_id_override: match_configured_hashtag(&p.text, &self.hashtags),
+                source_external_id: p.id,
+            })
+            .collect())
     }
 
     async fn fetch_and_extract(
         &self,
         candidate: &CandidateRef,
     ) -> AppResult<Option<NewRecommendation>> {
-        let url = format!("{}/twitter/tweet/replies", self.base_url);
-        let resp: RepliesResponse = self
-            .get_json(
-                &url,
-                &[
-                    ("tweetId", candidate.source_external_id.as_str()),
-                    ("cursor", ""),
-                ],
-            )
-            .await?;
+        let query = format!(
+            "in_reply_to_tweet_id:{} from:{}",
+            candidate.source_external_id, self.screen_name
+        );
+        // start_time を省くと直近 30 日に限られるので、 候補の検索窓の上限に揃える。
+        let since = compute_since(Utc::now().date_naive(), None, self.backfill_days);
 
-        for reply in resp.replies {
-            let is_self = reply
-                .author
-                .as_ref()
-                .map(|a| a.user_name.eq_ignore_ascii_case(&self.screen_name))
-                .unwrap_or(false);
-            if !is_self {
-                continue;
-            }
+        for reply in self.search(&query, since).await? {
             let mut urls: Vec<String> = reply
                 .entities
-                .as_ref()
-                .map(|e| e.urls.iter().map(|u| u.expanded_url.clone()).collect())
+                .map(|e| e.urls.into_iter().filter_map(|u| u.expanded_url).collect())
                 .unwrap_or_default();
-            urls.push(reply.text.clone());
+            urls.push(reply.text);
             if let Some(album_url) = first_spotify_album_url(&urls) {
                 let featured_at = created_at_to_jst_date(&reply.created_at)
                     .unwrap_or_else(|| (Utc::now() + chrono::Duration::hours(9)).date_naive());
@@ -361,7 +332,7 @@ mod tests {
     #[test]
     fn created_at_parses_to_jst_date() {
         // 2026-05-30 23:30 UTC は JST で 2026-05-31
-        let d = created_at_to_jst_date("Sat May 30 23:30:00 +0000 2026").unwrap();
+        let d = created_at_to_jst_date("2026-05-30T23:30:00.000Z").unwrap();
         assert_eq!(d, NaiveDate::from_ymd_opt(2026, 5, 31).unwrap());
     }
 
@@ -397,19 +368,15 @@ mod tests {
     }
 
     #[test]
-    fn build_query_single_vs_multiple_hashtags() {
+    fn build_query_with_single_hashtag() {
         assert_eq!(
-            build_query("taizooo", &["yetanotherfunkstudy".into()], "2026-05-03"),
-            "from:taizooo #yetanotherfunkstudy since:2026-05-03"
+            build_query("taizooo", &["yetanotherfunkstudy".into()]),
+            "from:taizooo #yetanotherfunkstudy -is:retweet"
         );
-        assert_eq!(
-            build_query(
-                "taizooo",
-                &["yetanotherfunkstudy".into(), "yetanotherbachstudy".into()],
-                "2026-05-03"
-            ),
-            "from:taizooo (#yetanotherfunkstudy OR #yetanotherbachstudy) since:2026-05-03"
-        );
+    }
+
+    #[test]
+    fn build_query_joins_multiple_hashtags_with_or() {
         assert_eq!(
             build_query(
                 "taizooo",
@@ -417,10 +384,9 @@ mod tests {
                     "yetanotherfunkstudy".into(),
                     "yetanotherbachstudy".into(),
                     "FUNKStudy".into()
-                ],
-                "2026-05-03"
+                ]
             ),
-            "from:taizooo (#yetanotherfunkstudy OR #yetanotherbachstudy OR #FUNKStudy) since:2026-05-03"
+            "from:taizooo (#yetanotherfunkstudy OR #yetanotherbachstudy OR #FUNKStudy) -is:retweet"
         );
     }
 
@@ -444,7 +410,7 @@ mod tests {
     async fn list_candidates_returns_funkstudy_posts() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/twitter/tweet/advanced_search"))
+            .and(path("/2/tweets/search/all"))
             .respond_with(ResponseTemplate::new(200).set_body_string(fixture("search.json")))
             .mount(&server)
             .await;
@@ -462,9 +428,9 @@ mod tests {
         );
     }
 
-    // scrape_log を配線すると、 since が「前回成功 − マージン」まで縮まって
-    // advanced_search に渡ること。 期待クエリ以外は 404 になるので、 成功すれば
-    // 縮んだ since で呼んだ証明になる。
+    // scrape_log を配線すると、 start_time が「前回成功 − マージン」まで縮まって
+    // 検索 API に渡ること。 期待値以外は 404 になるので、 成功すれば
+    // 縮んだ start_time で呼んだ証明になる。
     #[tokio::test]
     async fn list_candidates_narrows_since_with_scrape_log_anchor() {
         use crate::server::scrape_log::ScrapeLog;
@@ -482,16 +448,14 @@ mod tests {
         .await
         .unwrap();
 
-        let expected_since = (yesterday.date_naive() - chrono::Duration::days(7))
-            .format("%Y-%m-%d")
+        let expected_start = (yesterday.date_naive() - chrono::Duration::days(7))
+            .format("%Y-%m-%dT00:00:00Z")
             .to_string();
-        let expected_query =
-            format!("from:taizooo #yetanotherfunkstudy since:{expected_since}");
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/twitter/tweet/advanced_search"))
-            .and(wiremock::matchers::query_param("query", expected_query.as_str()))
+            .and(path("/2/tweets/search/all"))
+            .and(wiremock::matchers::query_param("start_time", expected_start.as_str()))
             .respond_with(ResponseTemplate::new(200).set_body_string(fixture("search.json")))
             .mount(&server)
             .await;
@@ -508,7 +472,7 @@ mod tests {
     async fn fetch_and_extract_pulls_spotify_from_self_reply() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/twitter/tweet/replies"))
+            .and(path("/2/tweets/search/all"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_string(fixture("replies_with_spotify.json")),
             )
@@ -528,54 +492,98 @@ mod tests {
             Some("https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy")
         );
         assert_eq!(rec.source_external_id, "1001");
-        assert_eq!(rec.featured_at, NaiveDate::from_ymd_opt(2026, 5, 30).unwrap());
+        assert_eq!(rec.featured_at, NaiveDate::from_ymd_opt(2026, 5, 31).unwrap());
         assert!(rec.artist_name.is_empty());
     }
 
-    // 実 API (twitterapi.io) の replies レスポンスは top-level が `replies` ではなく `tweets`、
-    // かつ本体ポスト自身も配列に含む。 実レスポンスを模した fixture で回帰を固定する。
     #[tokio::test]
-    async fn fetch_and_extract_handles_real_tweets_keyed_replies() {
+    async fn list_candidates_is_empty_when_search_has_no_results() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/twitter/tweet/replies"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_string(fixture("replies_real_shape.json")),
-            )
+            .and(path("/2/tweets/search/all"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(fixture("no_results.json")))
             .mount(&server)
             .await;
 
         let adapter =
             FunkstudyAdapter::new("key".into(), "taizooo".into(), 30).with_base_url(server.uri());
-        let cand = CandidateRef {
-            source_external_id: "2042213253716341074".into(),
-            source_url: "https://x.com/taizooo/status/2042213253716341074".into(),
-            source_id_override: None,
-        };
-        let rec = adapter.fetch_and_extract(&cand).await.unwrap().unwrap();
-        assert_eq!(
-            rec.spotify_url.as_deref(),
-            Some("https://open.spotify.com/album/7e8llQbStheFoOuhyvJGLo")
-        );
-        assert_eq!(rec.featured_at, NaiveDate::from_ymd_opt(2026, 4, 9).unwrap());
+        assert!(adapter.list_candidates().await.unwrap().is_empty());
     }
 
-    // twitterapi.io は QPS 制限で search 直後の replies を 429 で弾く (実測、 Retry-After なし)。
+    #[tokio::test]
+    async fn list_candidates_follows_next_token_past_empty_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/2/tweets/search/all"))
+            .and(wiremock::matchers::query_param("next_token", "page2"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(fixture("search.json")))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2/tweets/search/all"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"meta":{"result_count":0,"next_token":"page2"}}"#),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let adapter =
+            FunkstudyAdapter::new("key".into(), "taizooo".into(), 30).with_base_url(server.uri());
+        let cands = adapter.list_candidates().await.unwrap();
+        assert_eq!(cands.len(), 1);
+    }
+
+    // 期待するリクエスト以外は 404 になるので、 成功すれば認証・クエリ・窓が正しい証明になる。
+    #[tokio::test]
+    async fn fetch_and_extract_searches_self_replies_within_backfill_window() {
+        let expected_start = (Utc::now().date_naive() - chrono::Duration::days(45))
+            .format("%Y-%m-%dT00:00:00Z")
+            .to_string();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/2/tweets/search/all"))
+            .and(wiremock::matchers::header("Authorization", "Bearer key"))
+            .and(wiremock::matchers::query_param(
+                "query",
+                "in_reply_to_tweet_id:1001 from:taizooo",
+            ))
+            .and(wiremock::matchers::query_param("start_time", expected_start.as_str()))
+            .and(wiremock::matchers::query_param("post.fields", "created_at,entities"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(fixture("replies_with_spotify.json")),
+            )
+            .mount(&server)
+            .await;
+
+        let adapter =
+            FunkstudyAdapter::new("key".into(), "taizooo".into(), 45).with_base_url(server.uri());
+        let cand = CandidateRef {
+            source_external_id: "1001".into(),
+            source_url: "https://x.com/taizooo/status/1001".into(),
+            source_id_override: None,
+        };
+        assert!(adapter.fetch_and_extract(&cand).await.unwrap().is_some());
+    }
+
+    // search/all は 1 リクエスト/秒の制限があり、 候補一覧の直後の返信検索が 429 になりうる。
     // backoff リトライで自力回復することを検証する。 1 度 429 → 2 度目で 200。
     #[tokio::test]
     async fn fetch_and_extract_retries_on_429() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/twitter/tweet/replies"))
+            .and(path("/2/tweets/search/all"))
             .respond_with(ResponseTemplate::new(429))
             .up_to_n_times(1)
             .with_priority(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/twitter/tweet/replies"))
+            .and(path("/2/tweets/search/all"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_string(fixture("replies_real_shape.json")),
+                ResponseTemplate::new(200).set_body_string(fixture("replies_with_spotify.json")),
             )
             .with_priority(2)
             .mount(&server)
@@ -585,14 +593,14 @@ mod tests {
             .with_base_url(server.uri())
             .with_retry_base(Duration::from_millis(1));
         let cand = CandidateRef {
-            source_external_id: "2042213253716341074".into(),
-            source_url: "https://x.com/taizooo/status/2042213253716341074".into(),
+            source_external_id: "1001".into(),
+            source_url: "https://x.com/taizooo/status/1001".into(),
             source_id_override: None,
         };
         let rec = adapter.fetch_and_extract(&cand).await.unwrap().unwrap();
         assert_eq!(
             rec.spotify_url.as_deref(),
-            Some("https://open.spotify.com/album/7e8llQbStheFoOuhyvJGLo")
+            Some("https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy")
         );
     }
 
@@ -600,9 +608,9 @@ mod tests {
     async fn fetch_and_extract_errors_retryable_when_no_spotify_reply() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/twitter/tweet/replies"))
+            .and(path("/2/tweets/search/all"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_string(fixture("replies_without_spotify.json")),
+                ResponseTemplate::new(200).set_body_string(fixture("no_results.json")),
             )
             .mount(&server)
             .await;
@@ -622,7 +630,7 @@ mod tests {
     async fn fetch_and_extract_uses_source_id_override_for_source_id() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/twitter/tweet/replies"))
+            .and(path("/2/tweets/search/all"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_string(fixture("replies_with_spotify.json")),
             )
@@ -644,7 +652,7 @@ mod tests {
     async fn fetch_and_extract_falls_back_to_funkstudy_when_override_is_none() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/twitter/tweet/replies"))
+            .and(path("/2/tweets/search/all"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_string(fixture("replies_with_spotify.json")),
             )
