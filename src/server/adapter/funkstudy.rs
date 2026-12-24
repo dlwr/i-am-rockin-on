@@ -228,8 +228,7 @@ struct Post {
 
 #[derive(Debug, Deserialize)]
 struct Entities {
-    #[serde(default)]
-    urls: Vec<UrlEntity>,
+    urls: Option<Vec<UrlEntity>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -284,8 +283,11 @@ impl MediaSource for FunkstudyAdapter {
         for reply in self.search(&query, since).await? {
             let mut urls: Vec<String> = reply
                 .entities
-                .map(|e| e.urls.into_iter().filter_map(|u| u.expanded_url).collect())
-                .unwrap_or_default();
+                .and_then(|e| e.urls)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|u| u.expanded_url)
+                .collect();
             urls.push(reply.text);
             if let Some(album_url) = first_spotify_album_url(&urls) {
                 let featured_at = created_at_to_jst_date(&reply.created_at)
