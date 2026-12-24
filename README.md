@@ -41,7 +41,7 @@ mise run visual
 現在の取り込み元:
 - **rokinon** — Ameblo の「ロキノンには騙されないぞ」RSS から `YYYYMM推し` 記事を抽出
 - **pitchfork** — Pitchfork のアルバムレビューから直近 `PITCHFORK_RECENCY_DAYS` 日 ・ score `PITCHFORK_SCORE_THRESHOLD` 以上を抽出
-- **funkstudy** — X の taizooo (`FUNKSTUDY_SCREEN_NAME`) の `#yetanotherfunkstudy` / `#yetanotherbachstudy` / `#FUNKStudy`（`FUNKSTUDY_HASHTAGS` で増減可）付きポストを twitterapi.io 経由で拾い、 ぶら下がる返信中の Spotify アルバム URL から取り込む。 ドロップダウンには投稿ごとに実際のハッシュタグ名を表示する
+- **funkstudy** — X の taizooo (`FUNKSTUDY_SCREEN_NAME`) の `#yetanotherfunkstudy` / `#yetanotherbachstudy` / `#FUNKStudy`（`FUNKSTUDY_HASHTAGS` で増減可）付きポストを公式 X API 経由で拾い、 ぶら下がる返信中の Spotify アルバム URL から取り込む。 ドロップダウンには投稿ごとに実際のハッシュタグ名を表示する
 
 新メディアを足す場合は `MediaSource` trait を `impl` し、 `main.rs` で `add_scrape_job` を 1 行追加する。
 
@@ -57,10 +57,10 @@ mise run visual
 | `PITCHFORK_RECENCY_DAYS` | no | `90` | Pitchfork 取り込みの直近日数 |
 | `PITCHFORK_MAX_PAGES` | no | `3` | Pitchfork index ページネーション上限 |
 | `SCRAPE_THROTTLE_MS` | no | `800` | 候補処理の合間に挟む sleep。 `0` で skip |
-| `FUNKSTUDY_API_KEY` | no | — | twitterapi.io の API キー。 未設定なら funkstudy ソースは無効 |
+| `X_BEARER_TOKEN` | no | — | 公式 X API の Bearer Token。 未設定なら funkstudy ソースは無効 |
 | `FUNKSTUDY_ENABLED` | no | `1` | `0` で funkstudy ソースを無効化 |
 | `FUNKSTUDY_SCREEN_NAME` | no | `taizooo` | 監視する X アカウント |
-| `FUNKSTUDY_BACKFILL_DAYS` | no | `30` | advanced_search で遡る日数の上限。 定期実行は前回成功時刻 −7 日まで自動で窓を縮めてクレジットを節約する。 手動の `bin/scrape` は常にこの日数で遡るので、 取り逃しリペアはこちらで |
+| `FUNKSTUDY_BACKFILL_DAYS` | no | `30` | 検索で遡る日数の上限。 定期実行は前回成功時刻 −7 日まで自動で窓を縮めてクレジットを節約する。 手動の `bin/scrape` は常にこの日数で遡るので、 取り逃しリペアはこちらで |
 | `FUNKSTUDY_HASHTAGS` | no | `yetanotherfunkstudy,yetanotherbachstudy,FUNKStudy` | 取り込む `#…study` 系タグ（カンマ区切り・`#` 任意）。複数は OR 検索 |
 | `DISABLE_SCRAPE` | no | — | `1` で initial scrape と定期スケジューラを抑止。 視覚回帰テスト向けの knob |
 
