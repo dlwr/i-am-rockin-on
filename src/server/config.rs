@@ -11,8 +11,8 @@ pub struct Config {
     pub rokinon_max_pages: u32,
     /// 候補処理の合間に挟むレートリミット用 sleep。 短くすると検証時の運用が速くなる
     pub scrape_throttle_ms: u64,
-    /// twitterapi.io の API キー。 未設定なら funkstudy ソースは登録されない
-    pub funkstudy_api_key: Option<String>,
+    /// 公式 X API の Bearer Token。 未設定なら funkstudy ソースは登録されない
+    pub x_bearer_token: Option<String>,
     pub funkstudy_enabled: bool,
     pub funkstudy_screen_name: String,
     pub funkstudy_backfill_days: i64,
@@ -69,7 +69,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(800),
-            funkstudy_api_key: std::env::var("FUNKSTUDY_API_KEY")
+            x_bearer_token: std::env::var("X_BEARER_TOKEN")
                 .ok()
                 .filter(|s| !s.is_empty()),
             funkstudy_enabled: std::env::var("FUNKSTUDY_ENABLED").ok().as_deref() != Some("0"),
@@ -137,12 +137,12 @@ mod tests {
     #[test]
     fn funkstudy_defaults_when_env_absent() {
         let saved_db = std::env::var("DATABASE_URL").ok();
-        let saved_key = std::env::var("FUNKSTUDY_API_KEY").ok();
+        let saved_key = std::env::var("X_BEARER_TOKEN").ok();
         let saved_name = std::env::var("FUNKSTUDY_SCREEN_NAME").ok();
         let saved_days = std::env::var("FUNKSTUDY_BACKFILL_DAYS").ok();
         let saved_enabled = std::env::var("FUNKSTUDY_ENABLED").ok();
         let saved_tags = std::env::var("FUNKSTUDY_HASHTAGS").ok();
-        std::env::remove_var("FUNKSTUDY_API_KEY");
+        std::env::remove_var("X_BEARER_TOKEN");
         std::env::remove_var("FUNKSTUDY_SCREEN_NAME");
         std::env::remove_var("FUNKSTUDY_BACKFILL_DAYS");
         std::env::remove_var("FUNKSTUDY_ENABLED");
@@ -152,7 +152,7 @@ mod tests {
         std::env::set_var("SPOTIFY_CLIENT_SECRET", "y");
 
         let cfg = Config::from_env().unwrap();
-        assert!(cfg.funkstudy_api_key.is_none());
+        assert!(cfg.x_bearer_token.is_none());
         assert_eq!(cfg.funkstudy_screen_name, "taizooo");
         assert_eq!(cfg.funkstudy_backfill_days, 30);
         assert!(cfg.funkstudy_enabled);
@@ -165,7 +165,7 @@ mod tests {
             ]
         );
 
-        if let Some(v) = saved_key { std::env::set_var("FUNKSTUDY_API_KEY", v); }
+        if let Some(v) = saved_key { std::env::set_var("X_BEARER_TOKEN", v); }
         if let Some(v) = saved_name { std::env::set_var("FUNKSTUDY_SCREEN_NAME", v); }
         if let Some(v) = saved_days { std::env::set_var("FUNKSTUDY_BACKFILL_DAYS", v); }
         if let Some(v) = saved_enabled { std::env::set_var("FUNKSTUDY_ENABLED", v); }

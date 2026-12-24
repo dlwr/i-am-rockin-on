@@ -47,9 +47,9 @@ async fn main() -> anyhow::Result<()> {
         )),
         "funkstudy" => {
             let key = cfg
-                .funkstudy_api_key
+                .x_bearer_token
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("FUNKSTUDY_API_KEY required for --source funkstudy"))?;
+                .ok_or_else(|| anyhow::anyhow!("X_BEARER_TOKEN required for --source funkstudy"))?;
             Arc::new(
                 FunkstudyAdapter::new(
                     key,

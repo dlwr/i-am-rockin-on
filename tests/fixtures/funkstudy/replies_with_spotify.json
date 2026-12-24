@@ -1,24 +1,25 @@
 {
-  "replies": [
-    {
-      "id": "1002",
-      "url": "https://x.com/taizooo/status/1002",
-      "text": "https://t.co/short",
-      "createdAt": "Sat May 30 12:01:00 +0000 2026",
-      "author": { "userName": "taizooo" },
-      "entities": {
-        "urls": [
-          { "expanded_url": "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy?si=abc" }
-        ]
-      }
-    },
+  "data": [
     {
       "id": "1003",
-      "text": "https://open.spotify.com/album/SHOULDNOTWIN",
-      "createdAt": "Sat May 30 12:02:00 +0000 2026",
-      "author": { "userName": "someone_else" }
+      "text": "@taizooo いいね",
+      "created_at": "2026-05-30T23:40:00.000Z",
+      "entities": { "urls": null }
+    },
+    {
+      "id": "1002",
+      "text": "https://t.co/short",
+      "created_at": "2026-05-30T23:30:00.000Z",
+      "entities": {
+        "urls": [
+          { "url": "https://t.co/photo", "expanded_url": null },
+          {
+            "url": "https://t.co/short",
+            "expanded_url": "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy?si=abc"
+          }
+        ]
+      }
     }
   ],
-  "has_next_page": false,
-  "next_cursor": ""
+  "meta": { "newest_id": "1003", "oldest_id": "1002", "result_count": 2 }
 }
