@@ -68,11 +68,11 @@ async fn main() -> anyhow::Result<()> {
         throttle_ms: cfg.scrape_throttle_ms,
     });
 
-    let funkstudy_on = cfg.funkstudy_enabled && cfg.funkstudy_api_key.is_some();
+    let funkstudy_on = cfg.funkstudy_enabled && cfg.x_bearer_token.is_some();
     let funkstudy_pipeline = funkstudy_on.then(|| {
         let source: Arc<dyn MediaSource> = Arc::new(
             FunkstudyAdapter::new(
-                cfg.funkstudy_api_key.clone().expect("checked by funkstudy_on"),
+                cfg.x_bearer_token.clone().expect("checked by funkstudy_on"),
                 cfg.funkstudy_screen_name.clone(),
                 cfg.funkstudy_backfill_days,
             )
@@ -91,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
         })
     });
     if !funkstudy_on {
-        tracing::info!("funkstudy source disabled (FUNKSTUDY_API_KEY 未設定 or FUNKSTUDY_ENABLED=0)");
+        tracing::info!("funkstudy source disabled (X_BEARER_TOKEN 未設定 or FUNKSTUDY_ENABLED=0)");
     }
 
     // Visual regression tests set DISABLE_SCRAPE=1 to keep the DB pristine —
